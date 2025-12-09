@@ -1,0 +1,103 @@
+# AI 图文视频自动化生成方案 (DeepSeek + EdgeTTS + 即梦)
+
+本方案旨在构建一套从文案到视频的自动化/半自动化工作流。核心目标是实现**文案 -> 音频 -> 分镜画面 -> 自动对齐合成**的闭环。
+
+## 1. 核心工作流 (Workflow)
+
+1.  **文案策划**: 输入主题，使用 **DeepSeek-V3** 生成脚本，并拆分为分镜描述。
+2.  **语音合成 (TTS)**: 使用 **EdgeTTS (微软)** 将脚本转换为高表现力语音，并计算/提取时长。
+3.  **视觉生成**: 使用 **即梦 (Jimeng) API** 根据分镜描述生成高质量静态图。
+4.  **自动合成**: 利用 FFmpeg，根据音频时长，将视觉素材与音频对齐合成。
+
+---
+
+## 2. 工具栈配置
+
+### 2.1 文案与分镜 (LLM)
+*   **模型**: **DeepSeek-V3**
+*   **优势**: 中文理解能力强，逻辑推理出色，适合生成具有逻辑性的分镜脚本。
+*   **输出**: 结构化 JSON 数据（包含画面描述、台词）。
+
+### 2.2 语音合成 (TTS)
+*   **服务**: **EdgeTTS (Microsoft Edge)**
+*   **优势**: 免费、无限制，中文女声（晓晓）效果自然，支持时间戳提取。
+*   **接口**: `edge-tts` Python 库。
+
+### 2.3 画面生成 (Visual)
+*   **服务**: **即梦 (Jimeng) API**
+*   **优势**: 画面审美高，中文 Prompt 理解能力好，生成速度较快，适合国内环境。
+*   **类型**: 文生图 (Text-to-Image)。
+
+---
+
+## 3. 详细技术方案与实现细节
+
+### 步骤 1: DeepSeek-V3 生成结构化脚本
+**API 调用**: 调用 DeepSeek-V3 接口，通过 System Prompt 约束输出格式。
+**Prompt 核心逻辑**: 要求输出 JSON 格式，包含 `scene_id`, `text` (台词), `image_prompt` (画面提示词, 针对即梦优化)。
+
+```json
+[
+  {
+    "id": 1,
+    "text": "清晨的第一缕阳光穿过森林，照在古老的遗迹上。",
+    "prompt": "极具电影感，早晨，森林，古老遗迹，丁达尔光效，高分辨率，8k",
+    "duration_estimate": 4
+  },
+  ...
+]
+```
+
+### 步骤 2: EdgeTTS 音频生成与时长获取
+**流程**:
+1.  遍历 JSON 中的 `text` 字段。
+2.  调用 **EdgeTTS** 生成音频文件 (MP3)。
+    *   *注*: EdgeTTS 免费且生成速度快。
+3.  **时长计算**:
+    *   下载音频后使用 Python 的 `mutagen` 库读取音频文件的实际时长 (`audio.duration_seconds`)。
+4.  更新 JSON 数据，写入 `audio_path` 和精准的 `duration`。
+
+### 步骤 3: 即梦 (Jimeng) 画面生成
+**流程**:
+1.  遍历 JSON 中的 `image_prompt`。
+2.  调用 **即梦 API** 提交生图任务 (文生图)。
+    *   参数建议: 设置合适的宽高比 (如 16:9)，开启画质增强。
+3.  轮询任务状态，获取图片 URL 并下载到本地。
+4.  (可选) 若需动态效果，可进一步调用即梦的图生视频 API (若开放) 或使用简单的 OpenCV/FFmpeg 运镜处理。
+
+### 步骤 4: FFmpeg 自动合成
+**核心思路**: 利用计算出的音频时长，控制图片的显示时长，实现音画同步。
+
+**处理逻辑**:
+对于每个场景 $i$:
+1.  **输入**: 图片 `image_$i.png` 和 音频 `audio_$i.mp3`。
+2.  **动效 (Ken Burns)**: 为了避免画面静止，添加推拉镜头效果。
+    ```bash
+    # 示例: 图片时长匹配音频时长，并添加轻微放大效果
+    ffmpeg -loop 1 -i image_$i.png -i audio_$i.mp3 -t <AUDIO_DURATION> \
+    -vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2, \
+    zoompan=z='min(zoom+0.0015,1.5)':d=700:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'" \
+    -c:v libx264 -pix_fmt yuv420p -shortest temp_$i.mp4
+    ```
+3.  **合并**:
+    将所有 `temp_$i.mp4` 片段写入 `list.txt`，然后执行 concat：
+    ```bash
+    ffmpeg -f concat -safe 0 -i list.txt -c copy output.mp4
+    ```
+
+---
+
+## 4. 进阶优化
+
+1.  **字幕挂载**:
+    *   如果在步骤 2 中生成了 SRT 字幕，最后一步合成时可直接挂载：`-vf subtitles=subs.srt`。
+2.  **背景音乐 (BGM)**:
+    *   根据视频总时长，混合一段 BGM，并设置自动淡入淡出 (`afade`) 和 自动回避 (`sidechaincompress`) 以突显人声。
+
+## 5. 开发路线图 (Todo)
+
+- [ ] **配置管理**: 设置 DeepSeek, 即梦的 API Key (EdgeTTS 无需 Key)。
+- [ ] **脚本生成模块**: 实现 DeepSeek-V3 API 的调用封装。
+- [ ] **音频模块**: 实现 EdgeTTS 调用及音频时长计算 (`mutagen`).
+- [ ] **视觉模块**: 实现 即梦 API 的异步任务轮询与图片下载。
+- [ ] **合成模块**: 编写 Python 脚本自动生成 FFmpeg 命令并执行。
